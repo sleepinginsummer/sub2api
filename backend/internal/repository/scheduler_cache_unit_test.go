@@ -466,6 +466,15 @@ func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T)
 				"checked_at":      checkedAt,
 				"trigger_window":  "7d",
 			},
+			// 可消耗积分与重置卡是两套额度：调度侧要读它判定"无卡但还能靠积分服务"。
+			"codex_credits_snapshot": map[string]any{
+				"credits": map[string]any{
+					"has_credits": true,
+					"unlimited":   false,
+					"balance":     "62500.0000000000",
+				},
+				"fetched_at": time.Now().Unix(),
+			},
 		},
 	}
 
@@ -484,6 +493,7 @@ func TestSchedulerMetadataPayload_KeepsOpenAIAutoResetCreditFields(t *testing.T)
 	require.Equal(t, service.OpenAIAutoResetStatusAvailable, state["status"])
 	require.EqualValues(t, 3, state["available_count"])
 	require.Equal(t, checkedAt, state["checked_at"])
+	require.Contains(t, cached.Extra, "codex_credits_snapshot", "积分快照必须进入调度投影")
 }
 
 func TestBuildSchedulerMetadataAccount_KeepsQuotaStateForCachedAccounts(t *testing.T) {

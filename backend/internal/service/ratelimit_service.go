@@ -1284,12 +1284,26 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 			return
 		}
 	}
+	// 积分（Codex credits）可用的 OpenAI 账号不能按"窗口耗尽"冻结：窗口 100% 后
+	// 上游仍允许继续消耗积分提供服务，把这类 429 冻结到窗口重置（数天）会让账号在
+	// 积分可用期内完全不可调度（见 issue #7882）。此时跳过窗口级冻结，落回可配置的
+	// 秒级 429 兜底冷却，由上游真实状态决定后续。
+	codexCreditsAvailable := openAICodexCreditsAvailable(account, headers, time.Now())
+	if codexCreditsAvailable {
+		// 响应头带回了当下的积分读数，顺手刷新快照，避免旧快照在后续请求里被当成"无积分"。
+		s.persistCodexCreditsSnapshotFromHeaders(ctx, account, headers)
+	}
 	// 1. OpenAI 平台：优先尝试解析 x-codex-* 响应头（用于 rate_limit_exceeded）
 	if account.Platform == PlatformOpenAI {
 		persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
 		s.persistOpenAICodexSnapshot(ctx, account, headers)
 		notifyOpenAIAutoReset(account.ID)
 		if resetAt := s.calculateOpenAI429ResetTime(headers); resetAt != nil {
+			if codexCreditsAvailable {
+				slog.Info("openai_429_credits_available_skip_window_freeze", "account_id", account.ID, "window_reset_at", *resetAt)
+				s.apply429FallbackRateLimit(ctx, account, "openai_credits_available")
+				return
+			}
 			s.notifyAccountSchedulingBlocked(account, *resetAt, "429")
 			if err := s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt); err != nil {
 				slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
@@ -1329,8 +1343,9 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	if resetTimestamp == "" {
 		switch account.Platform {
 		case PlatformOpenAI:
-			// 尝试解析 OpenAI 的 usage_limit_reached 错误
-			if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
+			// 尝试解析 OpenAI 的 usage_limit_reached 错误。
+			// 积分可用时不按窗口级重置冻结（见上方 codexCreditsAvailable 注释）。
+			if resetAt := parseOpenAIRateLimitResetTime(responseBody); resetAt != nil && !codexCreditsAvailable {
 				resetTime := time.Unix(*resetAt, 0)
 				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
 				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {

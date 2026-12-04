@@ -88,6 +88,56 @@ func TestShouldAutoPauseOpenAIAccountByQuota_AutoResetCreditStates(t *testing.T)
 		require.Equal(t, "quota_auto_reset_pending_5h", decision.reason)
 	})
 
+	t.Run("确认无卡但积分仍可用时继续调度", func(t *testing.T) {
+		extra := cloneOpenAIAutoResetExtra(baseExtra)
+		extra[OpenAIAutoResetCreditStateExtraKey] = OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusNoCredit, CheckedAt: now.Format(time.RFC3339), ErrorCode: "NO_RESET_CREDIT",
+		}
+		balance := "62500.0000000000"
+		extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{
+			Credits: &OpenAICredits{HasCredits: true, Balance: &balance}, FetchedAt: now.Unix(),
+		}
+		extra["codex_5h_used_percent"] = 100.0
+		extra["codex_5h_reset_at"] = now.Add(time.Hour).Format(time.RFC3339)
+		account := &Account{ID: 5, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
+		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
+		require.False(t, paused, "上游仍可按积分计费服务，不应停调")
+		require.Empty(t, decision.reason)
+	})
+
+	t.Run("积分快照过期时仍然暂停", func(t *testing.T) {
+		extra := cloneOpenAIAutoResetExtra(baseExtra)
+		extra[OpenAIAutoResetCreditStateExtraKey] = OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusNoCredit, CheckedAt: now.Format(time.RFC3339), ErrorCode: "NO_RESET_CREDIT",
+		}
+		balance := "62500.0000000000"
+		extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{
+			Credits: &OpenAICredits{HasCredits: true, Balance: &balance}, FetchedAt: now.Add(-openAICodexCreditsSnapshotStaleAfter - time.Minute).Unix(),
+		}
+		extra["codex_5h_used_percent"] = 100.0
+		extra["codex_5h_reset_at"] = now.Add(time.Hour).Format(time.RFC3339)
+		account := &Account{ID: 6, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
+		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
+		require.True(t, paused)
+		require.Equal(t, "quota_auto_reset_pending_5h", decision.reason)
+	})
+
+	t.Run("无卡但积分可用时普通暂停阈值也不停调", func(t *testing.T) {
+		// baseExtra 的 5h 用量 90% 已越过 auto_pause_5h_threshold(0.8)，但没到用卡阈值 100%。
+		extra := cloneOpenAIAutoResetExtra(baseExtra)
+		extra[OpenAIAutoResetCreditStateExtraKey] = OpenAIAutoResetCreditState{
+			Status: OpenAIAutoResetStatusNoCredit, CheckedAt: now.Format(time.RFC3339), ErrorCode: "NO_RESET_CREDIT",
+		}
+		balance := "1.5"
+		extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{
+			Credits: &OpenAICredits{HasCredits: true, Balance: &balance}, FetchedAt: now.Unix(),
+		}
+		account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra}
+		paused, decision := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
+		require.False(t, paused)
+		require.Empty(t, decision.reason)
+	})
+
 	t.Run("自然窗口重置后清除动态阻塞", func(t *testing.T) {
 		extra := cloneOpenAIAutoResetExtra(baseExtra)
 		extra["codex_5h_used_percent"] = 100.0

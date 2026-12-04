@@ -531,6 +531,23 @@ func grokQuotaSnapshotStaleForPause(snapshot *xai.QuotaSnapshot, now time.Time) 
 	return now.Sub(updatedAt) >= openAICodexAutoPauseStaleAfter
 }
 
+// openAICodexCreditsAvailableAfterResetCreditMiss 在"确认没有可用的重置卡"之后
+// 判断账号是否仍能靠 Codex 积分（点数）继续服务。重置卡与可消耗积分是两套独立
+// 额度：确认无卡不代表账号不可用，上游在窗口 100% 后仍允许按积分计费服务。
+//
+// 只在用卡状态明确为 no_credit 时放行：卡状态未知时仍按暂停处理并触发异步查询，
+// 否则任何缺状态的账号都会凭旧快照绕过管理端设置的暂停阈值。
+func openAICodexCreditsAvailableAfterResetCreditMiss(account *Account, now time.Time) bool {
+	if account == nil || account.Extra == nil {
+		return false
+	}
+	state := openAIAutoResetStateFromExtra(account.Extra)
+	if state == nil || state.Status != OpenAIAutoResetStatusNoCredit || state.AvailableCount > 0 {
+		return false
+	}
+	return openAICodexCreditsSnapshotUsable(openAICodexCreditsSnapshotFromExtra(account.Extra), now)
+}
+
 func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) (bool, openAIQuotaAutoPauseDecision) {
 	if account == nil || !account.IsOpenAI() || account.IsCPR() {
 		return false, openAIQuotaAutoPauseDecision{}
@@ -542,10 +559,17 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) 
 		utilization5h, has5h := resolveOpenAIQuotaUtilization(account.Extra, "5h", now)
 		utilization7d, has7d := resolveOpenAIQuotaUtilization(account.Extra, "7d", now)
 		if has5h && utilization5h >= config.Threshold5h {
+			// 确认无卡但积分仍可用：上游会按积分继续服务，不能按"额度耗尽"停调。
+			if openAICodexCreditsAvailableAfterResetCreditMiss(account, now) {
+				return false, openAIQuotaAutoPauseDecision{}
+			}
 			notifyOpenAIAutoResetFromScheduler(account.ID)
 			return true, openAIQuotaAutoPauseDecision{window: "5h", threshold: config.Threshold5h, utilization: utilization5h, reason: "quota_auto_reset_pending_5h"}
 		}
 		if has7d && utilization7d >= config.Threshold7d {
+			if openAICodexCreditsAvailableAfterResetCreditMiss(account, now) {
+				return false, openAIQuotaAutoPauseDecision{}
+			}
 			notifyOpenAIAutoResetFromScheduler(account.ID)
 			return true, openAIQuotaAutoPauseDecision{window: "7d", threshold: config.Threshold7d, utilization: utilization7d, reason: "quota_auto_reset_pending_7d"}
 		}
@@ -558,6 +582,9 @@ func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) 
 		if pauseReached5h || pauseReached7d {
 			state := openAIAutoResetStateFromExtra(account.Extra)
 			if state != nil && state.Status == OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !openAIAutoResetStateStale(state, now) {
+				return false, openAIQuotaAutoPauseDecision{}
+			}
+			if openAICodexCreditsAvailableAfterResetCreditMiss(account, now) {
 				return false, openAIQuotaAutoPauseDecision{}
 			}
 			notifyOpenAIAutoResetFromScheduler(account.ID)

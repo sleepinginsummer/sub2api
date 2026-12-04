@@ -1591,6 +1591,9 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.OpenAIAutoResetCredit5hThresholdExtraKey,
 		service.OpenAIAutoResetCredit7dThresholdExtraKey,
 		service.OpenAIAutoResetCreditStateExtraKey,
+		// 可消耗的 Codex 积分与重置卡是两套额度：候选过滤要用它判定"无卡但还能靠
+		// 积分继续服务"，裁掉后调度侧只能读到空快照，放行分支永远不会生效。
+		"codex_credits_snapshot",
 		"model_rate_limits",
 		service.UpstreamBillingProbeExtraKey,
 		service.GrokMediaEligibleExtraKey,
