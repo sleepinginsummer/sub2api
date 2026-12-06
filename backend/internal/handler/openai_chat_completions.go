@@ -228,6 +228,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		account := selection.Account
+		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
+			return
+		}
 		if reasoningPolicyErr != nil && !account.IsCPR() {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
