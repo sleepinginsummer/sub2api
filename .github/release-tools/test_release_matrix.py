@@ -144,7 +144,7 @@ class ReleaseMatrixTest(unittest.TestCase):
 
     def test_manual_release_of_older_tag_warns_and_uses_tag_version(self):
         release.VERSION_FILE.write_text('9.8.6\n')
-        args = argparse.Namespace(ref='v9.8.7', dry_run=False, simple=False, allow_version_mismatch=True)
+        args = argparse.Namespace(ref='v9.8.7', dry_run=False, simple=False, linux_only=False, allow_version_mismatch=True)
         with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs'}), patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
             release.plan(args)
         output = dict(line.split('=', 1) for line in Path('outputs').read_text().splitlines())
@@ -163,7 +163,9 @@ class ReleaseMatrixTest(unittest.TestCase):
 
     def test_sleepinsum_tag_selects_fork_linux_release(self):
         sha = 'a' * 40
-        args = argparse.Namespace(ref='v9.8.7-sleepinsum.1', dry_run=False, simple=False, linux_only=False)
+        # 标签自带 sleepinsum 后缀：VERSION 先与标签一致，才能验证 fork 矩阵选择本身。
+        release.VERSION_FILE.write_text('9.8.7-sleepinsum.1\n')
+        args = argparse.Namespace(ref='v9.8.7-sleepinsum.1', dry_run=False, simple=False, linux_only=False, allow_version_mismatch=False)
         with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs'}), patch.object(
                 subprocess, 'check_output', side_effect=[sha + '\n', sha + '\n']):
             release.plan(args)
