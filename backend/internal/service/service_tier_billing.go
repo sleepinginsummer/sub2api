@@ -63,8 +63,10 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
 // ResolveOpenAIServiceTierBilling applies the response-tier contract for the
 // selected credential. Public OpenAI API responses declare the actual tier and
 // may lower billing. The private ChatGPT Codex endpoint does not: it commonly
-// reports default for effective Fast turns, so OAuth-like credentials retain
-// the final outbound tier while still exposing the observed value.
+// reports default for effective Fast/Ultrafast turns, so OAuth-like credentials
+// — and OpenAI API-key credentials explicitly configured for Codex relays via
+// accounts.extra.openai_ignore_default_service_tier_downgrade — retain the
+// final outbound tier while still exposing the observed value.
 // CPR is an opaque policy boundary: its group may downgrade Fast, so only the
 // observed tier is authoritative there, with a base-rate fallback when unknown.
 func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
@@ -80,7 +82,7 @@ func ResolveOpenAIServiceTierBilling(account *Account, requested, observed strin
 			Downgraded: serviceTierBillingCheaper(billing, requested),
 		}
 	}
-	if account != nil && account.TargetsChatGPTCodexUpstream() && codexOAuthResponseTierIsNonAuthoritative(observed) {
+	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
 		return ServiceTierBillingResolution{
 			Requested: normalizeBillingServiceTier(requested),
 			Observed:  normalizeBillingServiceTier(observed),

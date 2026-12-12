@@ -5,6 +5,7 @@ on:
     # fork 的 CI 只跟踪开发分支，main 留给上游代码；发布标签由 release.yml 验证。
     branches-ignore:
       - main
+      - klno
     paths-ignore:
       - '**.md'
       - 'LICENSE'
@@ -52,7 +53,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.27.4'
+          go version | grep -q 'go1.27.5'
       - name: Unit tests
         working-directory: backend
         run: |
@@ -97,7 +98,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.27.4'
+          go version | grep -q 'go1.27.5'
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
