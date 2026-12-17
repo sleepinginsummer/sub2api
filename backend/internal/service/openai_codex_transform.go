@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -305,18 +306,30 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 	}
 
-	// ChatGPT internal Codex endpoint does not accept role:"system".
-	// Mirror its text into instructions because Codex OAuth requires it. Some
-	// callers must also keep the guidance in input as developer (notably
-	// Responses JSON object mode), while Chat Completions compatibility can
-	// omit text-only messages after promoting them losslessly.
-	if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
+	// ChatGPT internal Codex endpoint rejects role:"system".
+	// On models with cacheable developer prefixes (GPT-6.2/6.3), keep system
+	// messages in input as role:"developer" so they remain cacheable and out of
+	// turn-scoped top-level instructions. On earlier models, mirror system text
+	// into top-level instructions; callers may omit losslessly promoted
+	// text-only items while keeping JSON-object or mixed content as developer.
+	useCacheableDeveloperPrefix := usesCacheableCodexDeveloperPrefix(normalizedModel)
+	if useCacheableDeveloperPrefix {
+		if rewriteSystemMessagesToDeveloper(reqBody) {
+			result.Modified = true
+		}
+	} else if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
 		result.Modified = true
 	}
 
-	// instructions 处理逻辑：根据是否是 Codex CLI 分别调用不同方法
-	if !opts.SkipDefaultInstructions && applyInstructions(reqBody, opts.IsCodexCLI) {
-		result.Modified = true
+	// instructions 处理逻辑：仅在 instructions 为空时填充默认值。
+	if !opts.SkipDefaultInstructions && isInstructionsEmpty(reqBody) {
+		if useCacheableDeveloperPrefix && !opts.IsCompact {
+			if applyCacheableCodexDefault(reqBody, normalizedModel) {
+				result.Modified = true
+			}
+		} else if applyInstructions(reqBody, opts.IsCodexCLI) {
+			result.Modified = true
+		}
 	}
 	// gpt-5.3-codex-spark rejects the image_generation tool upstream (HTTP 400,
 	// param=tools); Codex CLI advertises it by default, so strip it for spark.
@@ -1310,6 +1323,33 @@ func extractTextFromContent(content any) string {
 	}
 }
 
+// usesCacheableCodexDeveloperPrefix reports models where top-level Responses
+// instructions are appended after input and billed uncached, so reusable
+// system/default guidance belongs in input developer messages.
+func usesCacheableCodexDeveloperPrefix(model string) bool {
+	return openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != ""
+}
+
+// rewriteSystemMessagesToDeveloper rewrites input items with role=="system" to
+// role=="developer" in place without copying their text into top-level
+// instructions.
+func rewriteSystemMessagesToDeveloper(reqBody map[string]any) bool {
+	input, ok := reqBody["input"].([]any)
+	if !ok || len(input) == 0 {
+		return false
+	}
+	modified := false
+	for _, item := range input {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "system" {
+			continue
+		}
+		m["role"] = "developer"
+		modified = true
+	}
+	return modified
+}
+
 // extractSystemMessagesFromInput scans input for role=="system" and mirrors
 // their text into reqBody["instructions"]. By default it maps those items to
 // developer so Responses JSON mode can still see JSON instructions in input.
@@ -1414,6 +1454,52 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 		}
 	}
 	return strings.Join(texts, "\n\n")
+}
+
+// applyCacheableCodexDefault handles missing instructions on full Responses
+// requests. Keep the OAuth compatibility field empty. A continuation already
+// has its prefix upstream.
+func applyCacheableCodexDefault(body map[string]any, model string) bool {
+	modified := false
+	if existing, ok := body["instructions"].(string); !ok || existing != "" {
+		body["instructions"] = ""
+		modified = true
+	}
+	if strings.TrimSpace(firstNonEmptyString(body["previous_response_id"])) != "" {
+		return modified
+	}
+	var input []any
+	switch v := body["input"].(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return modified
+		}
+		input = []any{map[string]any{"type": "message", "role": "user", "content": v}}
+	case []any:
+		input = v
+	default:
+		return modified
+	}
+	// Keep leading tool declarations and configuration updates in place.
+	// Client developer or system prefixes take precedence over the synthesized
+	// default; role:"system" items are rewritten in place to role:"developer".
+	pos := 0
+	for ; pos < len(input); pos++ {
+		item, _ := input[pos].(map[string]any)
+		if item["type"] != "additional_tools" && item["type"] != responsesConfigurationUpdate {
+			break
+		}
+	}
+	if pos == len(input) {
+		return modified
+	}
+	first, _ := input[pos].(map[string]any)
+	if first["role"] != "user" {
+		return modified
+	}
+	prefix := map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": defaultCodexSynthInstructions(model)}}}
+	body["input"] = slices.Insert(input, pos, any(prefix))
+	return true
 }
 
 // defaultCodexSynthInstructions 返回合成路径在 instructions 为空时应填入的默认提示词。
@@ -1806,7 +1892,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			}
 		}
 
-		if !isCodexToolCallItemType(typ) {
+		if !isCodexToolCallItemType(typ) && !isCodexVerbatimCallIDItemType(typ) {
 			ensureCopy()
 			delete(newItem, "call_id")
 		}
@@ -1880,6 +1966,18 @@ func isCodexToolCallItemType(typ string) bool {
 		"mcp_tool_call_output",
 		"custom_tool_call_output",
 		"tool_search_output":
+		return true
+	default:
+		return false
+	}
+}
+
+// isCodexVerbatimCallIDItemType matches client-executed video_read items. The
+// upstream pairs the call and its output by the original call_id, so it is kept
+// as is: neither stripped nor rewritten to the fc_ prefix.
+func isCodexVerbatimCallIDItemType(typ string) bool {
+	switch typ {
+	case "video_read_call", "video_read_call_output", "video_metadata_call", "video_metadata_call_output":
 		return true
 	default:
 		return false

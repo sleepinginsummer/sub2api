@@ -781,10 +781,26 @@ const normalizeModelVariant = (model: string): string => model
   .replace(/-\d{4}-\d{2}-\d{2}$/, '')
   .replace(/-\d{8}$/, '')
 
+const GEMINI_THINKING_TIER_SUFFIX = /-(minimal|low|medium|high|xhigh|max|tiered)$/
+
+const normalizeAuditModelName = (model: string): string => model.trim().toLowerCase().replace(/^models\//, '')
+
+// Antigravity reports the base Gemini model (gemini-4-neon) for tier IDs such as
+// gemini-4-neon-high. The backend no longer flags this pair; this keeps rows recorded
+// before that fix classified as a variant rather than a different model.
+const isGeminiThinkingTierBaseResponse = (sent: string, response: string): boolean => {
+  const sentName = normalizeAuditModelName(sent)
+  if (!sentName.startsWith('gemini-') || !GEMINI_THINKING_TIER_SUFFIX.test(sentName)) return false
+  const base = sentName.replace(GEMINI_THINKING_TIER_SUFFIX, '')
+  return base !== 'gemini' && base === normalizeAuditModelName(response)
+}
+
 const isLikelyModelVariant = (row: AdminUsageLog): boolean => {
   const sent = sentUpstreamModel(row)
   const response = row.upstream_response_model?.trim() || ''
-  return sent !== '' && response !== '' && normalizeModelVariant(sent) === normalizeModelVariant(response)
+  if (sent === '' || response === '') return false
+  return normalizeModelVariant(sent) === normalizeModelVariant(response) ||
+    isGeminiThinkingTierBaseResponse(sent, response)
 }
 
 // 网关池覆写的两种状态：池子交付时说的网关与实际落点一致 = 注入生效；不一致 = 上游下发了

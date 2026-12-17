@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -30,6 +31,17 @@ func (s *OpenAIGatewayService) Forward(
 	// 新增一条能打到 chatgpt.com 的转发入口时要照抄这两行。
 	ctx, gwpoolSink := withOpenAIGatewayPoolSink(ctx, c)
 	defer func() { gwpoolSink.publish(result) }()
+	if openaivideo.File(ctx) != nil || openaivideo.SingleTurn(ctx) {
+		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
+	}
+	if account != nil && account.Type == AccountTypeOAuth && bytes.Contains(body, []byte("video_read")) &&
+		account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityCodexVideoRead) &&
+		s.IsCodexVideoReadBridgeEnabled(ctx, account, getAPIKeyFromContext(c)) && !s.IsOpenAIOAuthRoutedToPlugin(account) {
+		body, err = openaivideo.WithoutPassiveTool(body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if account.UsesOpenAIRawRelay() {
@@ -494,14 +506,14 @@ func (s *OpenAIGatewayService) Forward(
 		(!account.IsOpenAIOAuthLike() || upstreamModel != "gpt-5.5") &&
 		!isOpenAIImageGenerationModel(upstreamModel) &&
 		!isCompactRequest
-	instructionsEmpty := requestView.InstructionsEmpty
+	// Remember the decision across patch flushes and the subsequent OAuth transform.
+	synthesize := requestView.InstructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses
+	cacheableDefault := synthesize && !realCodexLite && !isCompactRequest && usesCacheableCodexDeveloperPrefix(upstreamModel)
 	liteFallbackInstructions := ""
-	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
-		if realCodexLite {
-			liteFallbackInstructions = defaultCodexSynthInstructions(upstreamModel)
-		} else {
-			markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
-		}
+	if synthesize && realCodexLite {
+		liteFallbackInstructions = defaultCodexSynthInstructions(upstreamModel)
+	} else if synthesize && !cacheableDefault {
+		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
 	}
 	if billingModel != requestedModel {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", requestedModel, billingModel, account.Name, isCodexCLI)
@@ -520,6 +532,15 @@ func (s *OpenAIGatewayService) Forward(
 	if requestView.ReasoningEffort == "minimal" {
 		markPatchSet("reasoning.effort", "none")
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
+	}
+	if cacheableDefault {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if applyCacheableCodexDefault(decoded, upstreamModel) {
+			markDecodedModified()
+		}
 	}
 	if requestView.TextFormatType == "json_schema" || requestView.ResponseFormatType == "json_schema" {
 		decoded, decodeErr := ensureReqBody()
@@ -632,7 +653,7 @@ func (s *OpenAIGatewayService) Forward(
 			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                          isCodexCLI,
 				IsCompact:                           isCompactRequest,
-				SkipDefaultInstructions:             realCodexLite,
+				SkipDefaultInstructions:             realCodexLite || cacheableDefault,
 				PreserveUpstreamCallIDs:             isCodexCLI && deviceWireProfile,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
