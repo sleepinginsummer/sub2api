@@ -24,7 +24,11 @@ class ReleaseTests(unittest.TestCase):
         for name, key in ((self.archive, "archive"), ("deploy.py", "deploy"), ("image.tar", "image")):
             (self.out / name).write_bytes(name.encode())
             self.m[key + "_sha256"] = deploy.sha(self.out / name)
-        (self.out / "checksums.txt").write_text(self.m["archive_sha256"] + "  " + self.archive)
+        self.names = local.release_archives(self.version)
+        for name in self.names:
+            (self.out / name).write_bytes(name.encode())
+        self.m["archives"] = {name: deploy.sha(self.out / name) for name in self.names}
+        (self.out / "checksums.txt").write_bytes(local.checksums(self.m["archives"]).encode())
         (self.out / "manifest.json").write_text(json.dumps(self.m))
         self.draft = dict(id=12, tag_name=self.tag, target_commitish=self.commit, body="notes", draft=True,
                           prerelease=False, assets=[], html_url="offline")
@@ -67,7 +71,18 @@ class ReleaseTests(unittest.TestCase):
         self.publish()
         self.publish()
         self.assertFalse(self.draft["draft"])
-        self.assertEqual([a["name"] for a in self.draft["assets"]], [self.archive, "checksums.txt"])
+        self.assertEqual([a["name"] for a in self.draft["assets"]], self.names + ["checksums.txt"])
+        self.assertEqual(len(self.names), 5)
+        self.assertEqual(len((self.out / "checksums.txt").read_text().splitlines()), 5)
+
+    def test_non_deployment_asset_also_verified(self):
+        self.publish()
+        self.draft["assets"][4]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(RuntimeError, "published checksum mismatch"):
+            self.publish()
+        (self.out / self.names[-1]).write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "wrong checksum"):
+            local.validate(self.out, self.commit, self.version)
 
     def test_conflicting_draft_never_published(self):
         self.api("assets?name=" + self.archive, data=b"unrelated", upload=True)
@@ -102,11 +117,23 @@ class ReleaseTests(unittest.TestCase):
 
     def test_build_failure_stops_publication(self):
         with patch.object(local, "ROOT", self.out), patch.object(local, "source", return_value=(self.commit, self.version)), \
+                patch.object(local.codex_protocol, "check"), \
                 patch.object(local, "build", side_effect=RuntimeError("CI failed")), patch.object(local, "publish") as publish, \
                 patch("sys.argv", ["local", "--publish", "--notes", "notes", "--lease", self.commit]):
             with self.assertRaisesRegex(RuntimeError, "CI failed"):
                 local.main()
             publish.assert_not_called()
+
+    def test_protocol_drift_stops_build_and_reused_publication(self):
+        for reuse in ([], ["--reuse", str(self.out)]):
+            with patch.object(local, "source", return_value=(self.commit, self.version)), \
+                    patch.object(local.codex_protocol, "check", side_effect=RuntimeError("drift")), \
+                    patch.object(local, "build") as build, patch.object(local, "publish") as publish, \
+                    patch("sys.argv", ["local", "--publish", "--notes", "notes", "--lease", self.commit, *reuse]):
+                with self.assertRaisesRegex(RuntimeError, "drift"):
+                    local.main()
+                build.assert_not_called()
+                publish.assert_not_called()
 
     def test_failed_first_host_stops_second(self):
         with patch.object(local, "ssh", side_effect=["resume", "", '{"success":false}']) as ssh, \
