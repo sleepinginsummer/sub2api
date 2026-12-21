@@ -25,7 +25,7 @@ func (c *openAIQuotaCachedUsage) fresh(now time.Time) bool {
 	return c != nil && now.Before(c.nextAllowedAt)
 }
 
-func (s *OpenAIQuotaService) querySharedUsage(ctx context.Context, accountID int64, force bool) (*openAIQuotaUsageResult, error) {
+func (s *OpenAIQuotaService) querySharedUsage(ctx context.Context, accountID int64, force, refresh bool) (*openAIQuotaUsageResult, error) {
 	call, err := s.prepareUpstreamCall(ctx, accountID, false)
 	if err != nil {
 		return nil, err
@@ -49,17 +49,26 @@ func (s *OpenAIQuotaService) querySharedUsage(ctx context.Context, accountID int
 	if !force && observed.fresh(time.Now()) {
 		return &openAIQuotaUsageResult{usage: observed.usage, call: call}, observed.err
 	}
-	resultCh := s.usageFlight.DoChan(key, func() (any, error) {
+	// Admin refresh may mark a revoked credential. Never delegate that decision
+	// to a read-only flight or share the resulting account error with readers.
+	flightKey := key
+	if refresh {
+		flightKey = fmt.Sprintf("refresh:%d:%s", call.account.ID, key)
+	}
+	resultCh := s.usageFlight.DoChan(flightKey, func() (any, error) {
 		// Close the cache-check/flight gap: a refresh completed while this caller
 		// joined. Force may bypass an old deadline, not a concurrent fresh result.
-		if current := load(); current != observed && current.fresh(time.Now()) {
+		if current := load(); current != observed && current.fresh(time.Now()) && (!refresh || current.err == nil) {
 			return &openAIQuotaUsageResult{usage: current.usage, call: call}, current.err
 		}
 		// One canceled dashboard request must not cancel the shared query for
 		// other callers. The detached operation still has a hard time limit.
 		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openaiQuotaUpstreamTimeout)
 		defer cancel()
-		result, err := s.fetchUsage(callCtx, accountID, call)
+		result, err := s.fetchUsage(callCtx, accountID, call, refresh)
+		if refresh && err != nil {
+			return nil, err
+		}
 		cached := &openAIQuotaCachedUsage{err: err, nextAllowedAt: nextOpenAIProbeAllowedAt(time.Now())}
 		if result != nil {
 			cached.usage = result.usage

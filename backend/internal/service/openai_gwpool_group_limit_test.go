@@ -77,6 +77,8 @@ func TestGatewayPoolGroupLimitCreateUpdateDuplicateAndAuthCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, group.OpenAIGatewayPoolActiveAccounts, "an omitted edit field must not reset the limit")
 	require.Equal(t, 2, cloneGroupForDuplicate(group, "offline-operation").OpenAIGatewayPoolActiveAccounts)
+	price8K := 0.625
+	group.ImagePrice8K = &price8K
 	apiKey := &APIKey{ID: 1, UserID: 1, GroupID: &group.ID, Key: "offline-key", Status: StatusActive,
 		User: &User{ID: 1, Status: StatusActive}, Group: group}
 	keys := &APIKeyService{}
@@ -88,4 +90,9 @@ func TestGatewayPoolGroupLimitCreateUpdateDuplicateAndAuthCache(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, used)
 	require.Equal(t, 2, restored.Group.OpenAIGatewayPoolActiveAccounts)
+	require.Equal(t, &price8K, restored.Group.ImagePrice8K)
+	cached.Snapshot.Version = 29 // Old upstream and fork snapshots did not contain both fields.
+	_, used, err = keys.applyAuthCacheEntry(apiKey.Key, &cached)
+	require.NoError(t, err)
+	require.False(t, used)
 }

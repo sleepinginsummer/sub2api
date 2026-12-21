@@ -129,6 +129,12 @@ func SingleTurn(ctx context.Context) bool {
 	return requestFromContext(ctx) != nil
 }
 
+// The API-key relay only accepts non-streaming hosted video. Client tool
+// calls, staged audio and the buffered SSE adapter run on the OAuth bridge.
+func RequiresDirectOAuth(ctx context.Context) bool {
+	return SingleTurn(ctx) || fileFromContext(ctx).stream
+}
+
 func AudioBytes(ctx context.Context) int {
 	if r := requestFromContext(ctx); r != nil {
 		return r.audioBytes
@@ -157,7 +163,10 @@ func (s *Store) Bind(ctx context.Context, owner OwnerHash, hasOwner bool, body [
 			done()
 			return ctx, nil, errors.New("input_video_reference requires a video file")
 		}
-		file := stagedFile{id: ref.video, data: entry.data, hasAudio: entry.media.hasAudio}
+		file := stagedFile{
+			id: ref.video, filename: entry.filename, data: entry.data,
+			hasAudio: entry.media.hasAudio, stream: ojson.GetBytes(body, "stream").Bool(),
+		}
 		return context.WithValue(ctx, fileKey{}, file), done, nil
 	}
 	r := &mediaRequest{client: ref.client, audio: make(map[string]*storedFile)}
@@ -270,27 +279,36 @@ func inspectReference(body []byte) (mediaReference, bool, error) {
 	return ref, true, nil
 }
 
-// WithoutPassiveTool removes an idle client video declaration only on an
-// opted-in Codex account. Other accounts can support the native tool directly.
+// WithoutPassiveTool removes only an idle client video declaration. Callers
+// must opt into bridging or first receive an explicit unsupported-tool error.
 func WithoutPassiveTool(body []byte) ([]byte, error) {
 	root := ojson.ParseBytes(body)
+	if root.Get("previous_response_id").String() != "" || root.Get("conversation").Exists() {
+		// A delta alone cannot prove the previous turn has no active media.
+		return body, nil
+	}
 	if choice := root.Get("tool_choice"); choice.Exists() && choice.Type != ojson.Null && choice.String() != "auto" && choice.String() != "none" && choice.Get("type").String() != "function" {
 		return body, nil
 	}
 	for _, item := range root.Get("input").Array() {
-		if strings.HasPrefix(item.Get("type").String(), "video_") {
+		if kind := item.Get("type").String(); strings.HasPrefix(kind, "video_") || strings.HasPrefix(kind, "input_video") {
 			return body, nil
 		}
-		for _, part := range item.Get("content").Array() {
-			if part.Get("type").String() == "input_video_reference" {
-				return body, nil
+		for _, field := range []string{"content", "output"} {
+			for _, part := range item.Get(field).Array() {
+				if strings.HasPrefix(part.Get("type").String(), "input_video") {
+					return body, nil
+				}
 			}
 		}
 	}
 	var remaining []json.RawMessage
 	tools := root.Get("tools").Array()
 	for _, tool := range tools {
-		if tool.Get("type").String() == "video_read" && tool.Get("execution").String() == "client" {
+		if tool.Get("type").String() == "video_read" {
+			if tool.Get("execution").String() != "client" {
+				return body, nil
+			}
 			continue
 		}
 		remaining = append(remaining, json.RawMessage(tool.Raw))

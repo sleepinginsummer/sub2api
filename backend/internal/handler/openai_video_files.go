@@ -124,7 +124,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 		return true, nil, true
 	}
 	if requestPlatform != service.PlatformOpenAI {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth model")
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth or video_read-enabled API key model")
 		return true, nil, true
 	}
 	owner, ownerOK := videoCallerOwner(subject, apiKey)

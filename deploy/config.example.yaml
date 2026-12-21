@@ -50,6 +50,14 @@ server:
   # Applies to all requests, especially important for h2c first request memory protection
   # 适用于所有请求，对 h2c 第一请求的内存保护尤为重要
   max_request_body_size: 268435456
+  # Graceful shutdown & process-level blue-green reload settings
+  # 优雅停机与进程级蓝绿热升级/热重启配置：
+  # - shutdown_drain_seconds: Keep serving with /health=503 for this many seconds on external stop (default: 0)
+  # - shutdown_timeout_seconds: Max wait for in-flight requests on full SIGTERM/SIGINT stop (default: 5)
+  # - graceful_reload_timeout_seconds: Max wait for in-flight HTTP/SSE/WebSocket streams on old worker during hot reload/upgrade (default: 600)
+  shutdown_drain_seconds: 0
+  shutdown_timeout_seconds: 5
+  graceful_reload_timeout_seconds: 600
   # HTTP/2 Cleartext (h2c) configuration
   # HTTP/2 Cleartext (h2c) 配置
   h2c:
@@ -344,6 +352,9 @@ gateway:
   # and audio file references require GPT-6.3 Astra. Inline audio is passed through separately.
   # 直连 OpenAI OAuth：音视频内存暂存及无状态 video_read 桥接（JSON 或缓冲 SSE）。
   # 客户端视频、视频音轨和音频文件引用需要 GPT-6.3 Astra；不影响原有内联音频。
+  # API key relays support non-streaming hosted video only and must opt in via
+  # extra.codex_video_read_bridge=true. They never inherit channel or global enablement.
+  # API Key 仅中继非流式托管视频，须账号显式开启，不继承渠道或全局启用设置。
   #
   # Default false keeps /v1/files disabled and passes /v1/responses requests untouched.
   # Can also be overridden per channel (features_config.codex_video_read_bridge) or per
@@ -657,6 +668,9 @@ gateway:
     # Slot cleanup interval (duration)
     # 并发槽位清理周期（时间段）
     slot_cleanup_interval: 30s
+    # Skip clearing other processes' Redis concurrency slots on startup (auto-enabled during hot reload; set true for multi-replica deployments)
+    # 启动时不清理其他进程持有的并发槽位（进程级热升级时自动生效；多副本部署建议设为 true）
+    skip_startup_slot_cleanup: false
     # 是否允许受控回源到 DB（默认 true，保持现有行为）
     db_fallback_enabled: true
     # 受控回源超时（秒），0 表示不额外收紧超时
@@ -1386,6 +1400,7 @@ update:
 #
 # 换其它厂商对象存储：只要它兼容 S3 API 即可直接用；如需完全自定义，实现
 # service.ImageStorage 接口（Save(ctx, key, contentType, data) -> url）即可。
+image_task_result_ttl_seconds: 86400
 image_storage:
   enabled: false
   # S3 兼容端点。AWS 官方可留空；R2 形如 https://<account_id>.r2.cloudflarestorage.com

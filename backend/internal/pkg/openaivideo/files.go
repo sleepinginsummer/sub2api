@@ -1018,11 +1018,17 @@ func (s *Store) commit(owner OwnerHash, data []byte, media mediaType, filename s
 // immediately, while owner and global memory quotas are refunded only after the
 // last active lease is released.
 func (s *Store) Acquire(owner OwnerHash, hasOwner bool, id string) ([]byte, func(), bool) {
+	data, _, release, ok := s.AcquireWithFilename(owner, hasOwner, id)
+	return data, release, ok
+}
+
+// AcquireWithFilename also returns the sanitized name used for upstream relay.
+func (s *Store) AcquireWithFilename(owner OwnerHash, hasOwner bool, id string) ([]byte, string, func(), bool) {
 	entry, release, ok := s.acquireMedia(owner, hasOwner, id)
 	if !ok {
-		return nil, nil, false
+		return nil, "", nil, false
 	}
-	return entry.data, release, true
+	return entry.data, entry.filename, release, true
 }
 
 func (s *Store) acquireMedia(owner OwnerHash, hasOwner bool, id string) (*storedFile, func(), bool) {
