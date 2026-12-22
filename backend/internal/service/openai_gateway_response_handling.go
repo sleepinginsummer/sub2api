@@ -45,6 +45,7 @@ type openaiStreamingResult struct {
 
 type openaiNonStreamingResult struct {
 	*OpenAIUsage
+	upstreamType     RequestType
 	usage            *OpenAIUsage
 	responseID       string
 	imageCount       int
@@ -135,6 +136,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	var firstTokenMs *int
 	var firstAnswer openAIFirstAnswer
 	var firstFrame openAIFirstFrame
+	var preOutputProgress string
 	ttftMode := s.openAITTFTMode(ctx)
 	firstOutputProgressObserved := false
 	bufferedWriter := bufio.NewWriterSize(w, 4*1024)
@@ -601,6 +603,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			observer.ObserveOpenAI(dataBytes, eventType)
 			toolStarted = toolStarted || openAIStreamToolStarted(eventType, dataBytes)
 			firstFrame.observe(data, eventType, startTime)
+			if firstOutputTimer != nil {
+				switch eventType {
+				case "response.created", "response.queued", "response.in_progress":
+					preOutputProgress = strings.TrimPrefix(eventType, "response.")
+				}
+			}
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
 				sawTerminalEvent = true
@@ -1137,8 +1145,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			for ev := range events {
 				markEventProcessed(ev)
 			}
+			if longFirstOutput {
+				preOutputProgress = "work"
+			}
 			timeoutErr := s.newOpenAIFirstOutputTimeoutError(
-				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
+				ctx, c, account, openAIFirstOutputObservation{
+					websocket:    c.GetString("openai_ws_transport_reason") == "sse_ws_bridge",
+					firstFrameMs: firstFrame.ms,
+					progress:     preOutputProgress,
+				},
 				firstOutputStart, originalModel, reasoningEffort,
 				firstOutputTimeout, "semantic_output", resp.Header,
 			)
@@ -2033,6 +2048,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
+		upstreamType:     RequestTypeSync,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
@@ -2156,6 +2172,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
+		upstreamType:     RequestTypeStream,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),

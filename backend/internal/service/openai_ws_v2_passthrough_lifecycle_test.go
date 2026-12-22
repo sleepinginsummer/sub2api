@@ -267,6 +267,43 @@ func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *te
 	}
 }
 
+func TestPassthroughLifecycle_LaterTurnSubscriptionLimitNeverReplaysFirst(t *testing.T) {
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	account := wireProfileTestAccount(false)
+	account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSModeWSBridge
+	account.Extra["openai_oauth_responses_websockets_v2_enabled"] = true
+	server, serverErr := startPassthroughLifecycleServer(t, t.Context(), newPassthroughLifecycleService(cfg, upstream), account)
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, 2*time.Second)
+	upstream.Send(string(sseBridgeCompleted("resp_first")))
+	_, err := readPassthroughLifecycleFrame(t, client, 2*time.Second)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_first","input":[{"role":"user","content":"next"}]}`)))
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	const limit = `{"type":"error","error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`
+	upstream.Send(limit)
+	go func() { _, _, _ = client.Read(ctx) }()
+	select {
+	case err := <-serverErr:
+		var failure *UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+		require.JSONEq(t, limit, string(failure.ResponseBody))
+		payload, currentTurn := OpenAIWSCurrentTurnRetryPayload(err)
+		require.True(t, currentTurn)
+		require.Empty(t, payload)
+		require.Empty(t, upstream.writes)
+	case <-ctx.Done():
+		t.Fatal("relay did not return the later turn failure to the handler")
+	}
+}
+
 func TestPassthroughLifecycle_CyberTerminalEventsMarkBeforeAfterTurn(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -597,6 +634,117 @@ func TestPassthroughLifecycle_LeaseLossSendsRetryClose(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("passthrough lease-loss reader did not exit")
 	}
+}
+
+func TestPassthroughLifecycle_UpstreamRestart(t *testing.T) {
+	for _, idle := range []bool{false, true} {
+		t.Run(fmt.Sprintf("idle=%t", idle), func(t *testing.T) {
+			upstream := newStagedPassthroughConn()
+			cfg := passthroughLifecycleConfig()
+			var captured *gin.Context
+			var settlements atomic.Int32
+			server, serverErr := startPassthroughLifecycleServerWithHooks(t, t.Context(), newPassthroughLifecycleService(cfg, upstream), passthroughLifecycleAccount(),
+				func(c *gin.Context) *OpenAIWSIngressHooks {
+					captured = c
+					BeginOpsStreamTurn(c, 1)
+					return &OpenAIWSIngressHooks{
+						AfterTurn: func(_ int, _ *OpenAIForwardResult, _ error) { settlements.Add(1) },
+					}
+				})
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer func() { _ = client.CloseNow() }()
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			if idle {
+				upstream.Send(string(sseBridgeCompleted("resp_done")))
+			} else {
+				upstream.Send(`{"type":"response.created","response":{"id":"resp_active","usage":null}}`)
+			}
+			_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			upstream.Fail(fmt.Errorf("read: %w", coderws.CloseError{Code: coderws.StatusServiceRestart, Reason: "private upstream reason"}))
+			_, err = readPassthroughLifecycleFrame(t, client, 2*time.Second)
+			require.Equal(t, coderws.StatusServiceRestart, coderws.CloseStatus(err))
+			require.NotContains(t, err.Error(), "private upstream reason")
+			select {
+			case err = <-serverErr:
+			case <-time.After(2 * time.Second):
+				t.Fatal("relay did not release after a restart")
+			}
+			require.Equal(t, int32(1), settlements.Load())
+			require.Empty(t, upstream.writes, "never replay a possibly executed turn")
+			failure, failed := GetOpsStreamError(captured)
+			if idle {
+				require.NoError(t, err)
+				require.False(t, failed)
+			} else {
+				require.Equal(t, coderws.StatusServiceRestart, coderws.CloseStatus(err))
+				require.True(t, failed)
+				require.Equal(t, "upstream_ws_restart", failure.Code)
+				require.Equal(t, http.StatusServiceUnavailable, failure.IntendedStatus)
+			}
+		})
+	}
+}
+
+func TestPassthroughLifecycle_ConnectionLimitIsNotAClientError(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	BeginOpsStreamTurn(c, 1)
+	markOpenAIWSClientVisibleFailure(c, "error", []byte(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"websocket_connection_limit_reached","message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."}}`))
+	failure, ok := GetOpsStreamError(c)
+	require.True(t, ok)
+	require.Equal(t, http.StatusServiceUnavailable, failure.IntendedStatus)
+	require.Equal(t, "upstream_error", failure.ErrType)
+	require.Equal(t, "websocket_connection_limit_reached", failure.Code)
+	require.Equal(t, 400, failure.UpstreamStatus)
+}
+
+func TestPassthroughLifecycle_RetireOnlyBetweenTurns(t *testing.T) {
+	// Simulate the retirement boundary without waiting for an hour. Even
+	// when idle timeout is disabled, retirement must wait for the terminal.
+	started := make(chan struct{})
+	completed := make(chan struct{})
+	serverErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		frames := &openAIWSClientFrameConn{
+			conn: conn, controlCtx: r.Context(), retireAt: time.Now().Add(-time.Second),
+			interTurnStarted: make(chan struct{}, 1),
+		}
+		close(started)
+		go func() {
+			select {
+			case <-completed:
+				frames.markTurnCompleted()
+			case <-r.Context().Done():
+			}
+		}()
+		_, _, err = frames.ReadFrame(r.Context())
+		serverErr <- err
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	defer func() { _ = client.CloseNow() }()
+	<-started
+	closed := make(chan error, 1)
+	go func() {
+		_, _, readErr := client.Read(ctx)
+		closed <- readErr
+	}()
+	require.NoError(t, client.Ping(ctx), "an active turn must keep the socket alive")
+	close(completed)
+	require.Equal(t, coderws.StatusNormalClosure, coderws.CloseStatus(<-closed))
+	var closeErr *OpenAIWSClientCloseError
+	require.ErrorAs(t, <-serverErr, &closeErr)
+	require.Equal(t, openAIWSRetireReason, closeErr.Reason())
 }
 
 func TestPassthroughLifecycle_CompletedTurnStartsInterTurnIdle(t *testing.T) {
