@@ -139,7 +139,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
-	upstreamPassthroughModel := ""
 	compat := openAIResponsesCompatibilityOptions{
 		Config:               s.cfg,
 		Compact:              isOpenAIResponsesCompactPath(c),
@@ -153,7 +152,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, fmt.Errorf("set compact passthrough model: %w", setErr)
 			}
 			body = nextBody
-			upstreamPassthroughModel = compactMappedModel
 			attemptImageIntentInvalidated = true
 		}
 	}
@@ -375,6 +373,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if c != nil {
 		c.Set("openai_passthrough", true)
 	}
+	if sseBridge := s.newOpenAISSEWSBridge(c, account, canonicalImageIntentBody, reqStream); sseBridge != nil {
+		SetOpsUpstreamModel(c, policyModel)
+		syncOpenAIResponsesInstructionsEcho(c, body)
+		res, bridgeErr := s.forwardOpenAISSEWS(ctx, c, account, sseBridge, body, token, reqModel, policyModel, reasoningEffort, startTime)
+		if res != nil || bridgeErr != nil {
+			if res != nil && res.ImageCount > 0 {
+				res.BillingModel, res.ImageSize, res.ImageInputSize = imageBillingModel, imageSizeTier, imageInputSize
+			}
+			return res, bridgeErr
+		}
+	}
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
@@ -384,13 +393,16 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	var firstTokenMs *int
 	var firstAnswerMs *int
 	responseID := ""
+	upstreamPassthroughModel := ""
 	imageCount := 0
 	var imageOutputSizes []string
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
-			actualModel = reqModel
+			actualModel = strings.TrimSpace(reqModel)
 		}
+		upstreamPassthroughModel = actualModel
+		beginUpstreamResponseModelObservation(c)
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := gatewayPoolUpstreamContext(ctx, account)
 		syncOpenAIResponsesInstructionsEcho(c, body)
@@ -436,7 +448,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
-				upstreamPassthroughModel = fallbackModel
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -472,11 +483,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if reqStream {
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -500,11 +510,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		} else {
 			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -2791,6 +2800,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	ensureResponseFailedTerminal()
 	if err := documentScanner.Err(); err != nil {
+		if errors.Is(err, errOpenAISSEWSLostCursor) {
+			return nil, err
+		}
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 			return resultWithUsage(), nil

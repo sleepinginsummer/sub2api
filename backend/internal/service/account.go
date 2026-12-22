@@ -1936,13 +1936,25 @@ func (a *Account) GetCodingPlanProvider() string {
 		return PlatformKimi
 	case strings.Contains(baseURL, "bigmodel.cn"), strings.Contains(baseURL, "api.z.ai"):
 		return PlatformZhipu
-	case strings.Contains(baseURL, "minimax.io"),
+	case isMiniMaxCNBaseURL(baseURL),
+		strings.Contains(baseURL, "minimax.io"),
 		strings.Contains(baseURL, "minimaxi.com"),
 		strings.Contains(baseURL, "minimax.com"):
 		return PlatformMiniMax
 	default:
 		return ""
 	}
+}
+
+// Match the official mainland API origin before selecting the M Plan probe.
+// A relay may contain the provider name in its path or query.
+func isMiniMaxCNBaseURL(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Host)
+	return host == "api.minimax.cn" || host == "api.minimax.cn:443"
 }
 
 func isKimiCodingBaseURL(baseURL string) bool {
@@ -2547,7 +2559,24 @@ const (
 	OpenAIWSIngressModeCtxPool     = "ctx_pool"
 	OpenAIWSIngressModePassthrough = "passthrough"
 	OpenAIWSIngressModeHTTPBridge  = "http_bridge"
+	OpenAIWSModeWSBridge           = "ws_bridge"
 )
+
+// ws_bridge 只允许账号显式选择，不继承 ingress_mode_default。
+// 它只转换 SSE；原生 WS 在所有 ingress 消费点都等同于 passthrough。
+func (a *Account) isOpenAISSEWSBridgeEnabled() bool {
+	if a == nil || a.Platform != PlatformOpenAI {
+		return false
+	}
+	var mode string
+	switch {
+	case a.IsOpenAIOAuthLike():
+		mode, _ = a.Extra["openai_oauth_responses_websockets_v2_mode"].(string)
+	case a.IsOpenAIApiKey():
+		mode, _ = a.Extra["openai_apikey_responses_websockets_v2_mode"].(string)
+	}
+	return strings.EqualFold(strings.TrimSpace(mode), OpenAIWSModeWSBridge)
+}
 
 func normalizeOpenAIWSIngressMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
@@ -2578,7 +2607,7 @@ func normalizeOpenAIWSIngressDefaultMode(mode string) string {
 	return OpenAIWSIngressModeCtxPool
 }
 
-// ResolveOpenAIResponsesWebSocketV2Mode 返回账号在 WSv2 ingress 下的有效模式（off/ctx_pool/passthrough）。
+// ResolveOpenAIResponsesWebSocketV2Mode 返回账号在 WSv2 ingress 下的有效模式。
 //
 // 优先级：
 // 1. 分类型 mode 新字段（string）
@@ -2592,6 +2621,9 @@ func (a *Account) ResolveOpenAIResponsesWebSocketV2Mode(defaultMode string) stri
 	}
 	if a.Extra == nil {
 		return resolvedDefault
+	}
+	if a.isOpenAISSEWSBridgeEnabled() {
+		return OpenAIWSIngressModePassthrough
 	}
 
 	resolveModeString := func(key string) (string, bool) {
