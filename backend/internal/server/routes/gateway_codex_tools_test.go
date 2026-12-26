@@ -31,6 +31,7 @@ const mockToolCatalog = `{"tools":[
 	{"name":"sites.list_sites","inputSchema":{"type":"object"},"_meta":{"_codex_apps":{"resource_uri":"/sites/list"}}},
 	{"name":"chatgpt_space.create_page","inputSchema":{"type":"object","properties":{"title":{},"space_id":{},"initial_blocks":{},"idempotency_key":{}},"required":["title"]},"_meta":{"_codex_apps":{"resource_uri":"/space/create"}}},
 	{"name":"chatgpt_space.get_space","inputSchema":{"type":"object","properties":{"space_id":{},"other":{}},"required":["space_id","other"]},"_meta":{"_codex_apps":{"resource_uri":"/space/get"}}},
+	{"name":"sound.generate_audio","inputSchema":{"type":"object","properties":{"caption":{},"seconds":{},"seed":{},"transcript":{},"transcript_mode":{}},"required":["caption","seconds"]},"_meta":{"_codex_apps":{"resource_uri":"/sound/generate"}}},
 	{"name":"video_understanding.video_view","inputSchema":{"type":"object","properties":{"source_ref":{},"start":{},"end":{},"fps":{},"modalities":{},"resolution":{},"cursor":{}},"required":["source_ref"]},"_meta":{"_codex_apps":{"resource_uri":"/video/view"}}}
 ]}`
 
@@ -39,37 +40,59 @@ const siteReply = `{"structuredContent":{"id":"site-1","slug":"demo","title":"A"
 type codexToolMemory struct {
 	mu        sync.Mutex
 	grants    map[int64]service.CodexToolGrant
+	route     service.CodexToolRoute
 	resources map[string]service.CodexToolGrant
+	receipts  map[string]service.CodexToolResource
 	calls     []service.CodexToolCall
 	failStart bool
 }
 
-func (db *codexToolMemory) CodexToolGrant(_ context.Context, keyID int64) (*service.CodexToolGrant, error) {
+func (db *codexToolMemory) CodexToolGrants(_ context.Context, ids []int64) (map[int64]service.CodexToolGrant, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	g, ok := db.grants[keyID]
-	if !ok {
-		return nil, nil
+	out := make(map[int64]service.CodexToolGrant, len(ids))
+	for _, id := range ids {
+		if g, ok := db.grants[id]; ok {
+			out[id] = g
+		}
 	}
-	return &g, nil
+	return out, nil
 }
 
-func (db *codexToolMemory) SetCodexToolGrant(_ context.Context, g service.CodexToolGrant) error {
+func (db *codexToolMemory) SetCodexToolGrants(_ context.Context, grants []service.CodexToolGrant) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if len(g.Tools) == 0 {
-		delete(db.grants, g.KeyID)
-	} else {
-		db.grants[g.KeyID] = g
+	for _, g := range grants {
+		db.grants[g.AccountID] = g
 	}
 	return nil
 }
 
-func (db *codexToolMemory) OwnsCodexToolResource(_ context.Context, g service.CodexToolGrant, kind, id string) (bool, error) {
+func (db *codexToolMemory) CodexToolRoute(_ context.Context, id int64) (service.CodexToolRoute, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if id != 7100 {
+		return service.CodexToolRoute{}, service.ErrCodexToolDenied
+	}
+	return db.route, nil
+}
+
+func (db *codexToolMemory) SetCodexToolRoute(_ context.Context, _ int64, route service.CodexToolRoute) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.route = route
+	return nil
+}
+
+func (db *codexToolMemory) OwnedCodexToolResource(_ context.Context, g service.CodexToolGrant, kind, id string) (*service.CodexToolResource, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	owner := db.resources[kind+":"+id]
-	return owner.UserID == g.UserID && owner.AccountID == g.AccountID && owner.MemberHash == g.MemberHash, nil
+	if owner.UserID != g.UserID || owner.AccountID != g.AccountID || owner.MemberHash != g.MemberHash {
+		return nil, nil
+	}
+	receipt := db.receipts[kind+":"+id]
+	return &receipt, nil
 }
 
 func (db *codexToolMemory) ListCodexToolResources(_ context.Context, g service.CodexToolGrant, kinds []string) ([]service.CodexToolResource, error) {
@@ -88,10 +111,10 @@ func (db *codexToolMemory) ListCodexToolResources(_ context.Context, g service.C
 func (db *codexToolMemory) StartCodexToolCall(_ context.Context, g service.CodexToolGrant, name string) (int64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.failStart || db.grants[g.KeyID].Revision != g.Revision {
+	if db.failStart || db.grants[g.AccountID].Revision != g.Revision || db.route.Revision != g.PinRevision {
 		return 0, service.ErrCodexToolDenied
 	}
-	db.calls = append(db.calls, service.CodexToolCall{UserID: g.UserID, AccountID: g.AccountID, Tool: name, Status: "started"})
+	db.calls = append(db.calls, service.CodexToolCall{UserID: g.UserID, KeyID: g.KeyID, AccountID: g.AccountID, Tool: name, Status: "started"})
 	return int64(len(db.calls)), nil
 }
 
@@ -105,6 +128,10 @@ func (db *codexToolMemory) FinishCodexToolCall(_ context.Context, g service.Code
 			return service.ErrCodexToolDenied
 		}
 		db.resources[key] = g
+		if db.receipts == nil {
+			db.receipts = make(map[string]service.CodexToolResource)
+		}
+		db.receipts[key] = *resource
 	}
 	db.calls[id-1].Status = status
 	return nil
@@ -114,17 +141,6 @@ func (db *codexToolMemory) RecentCodexToolCalls(_ context.Context, _ int64) ([]s
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	return slices.Clone(db.calls), nil
-}
-
-func (r *videoRouteAPIKeyRepo) GetByID(_ context.Context, id int64) (*service.APIKey, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, k := range r.keys {
-		if k.ID == id {
-			return k, nil
-		}
-	}
-	return nil, service.ErrAPIKeyNotFound
 }
 
 func toolHarness(t *testing.T) (*videoRouteHarness, *codexToolMemory) {
@@ -154,6 +170,8 @@ func toolHarness(t *testing.T) (*videoRouteHarness, *codexToolMemory) {
 				result = siteReply
 			case "chatgpt_space.create_page":
 				result = `{"content":[],"structuredContent":{"metadata":{"page_id":"page_123","creator_account_user_id":"PRIVATE"}}}`
+			case "sound.generate_audio":
+				result = `{"structuredContent":{"task_id":"task-proxy","status":"pending"}}`
 			case "video_understanding.video_view":
 				result = `{"content":[{"type":"text","text":"{\"duration_seconds\":2.4,\"source_ref\":\"PRIVATE\"}"},{"type":"image","data":"YWJj","mimeType":"image/png","_meta":{"url":"PRIVATE"}},{"type":"audio","data":"YWJj","mimeType":"audio/wav"}]}`
 			default:
@@ -172,9 +190,10 @@ func toolRPCResponse(id, result string) *http.Response {
 		Body: io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":` + id + `,"result":` + result + `}`))}
 }
 
-func grantTools(t *testing.T, h *videoRouteHarness, key string, names ...string) {
+func grantTools(t *testing.T, h *videoRouteHarness, names ...string) {
 	t.Helper()
-	require.NoError(t, h.openAIGateway.SetCodexToolGrant(t.Context(), h.apiKeyRepo.keys[key], 920, names))
+	require.NoError(t, h.openAIGateway.SetCodexToolGrants(t.Context(), []int64{920}, names))
+	require.NoError(t, h.openAIGateway.SetCodexToolRoute(t.Context(), 7100, 920))
 }
 
 func callRPC(t *testing.T, h *videoRouteHarness, key, name, args string) gjson.Result {
@@ -210,12 +229,108 @@ func TestCodexToolsRequireExplicitGrant(t *testing.T) {
 	require.Empty(t, h.upstream.snapshot())
 }
 
+func TestCodexToolsFollowResponsesTurn(t *testing.T) {
+	h, db := toolHarness(t)
+	const alice, bob = "sk-video-alice", "sk-video-bob"
+	const meta = `{"thread_id":"client-A","turn_id":"turn-1","request_kind":"turn"}`
+	const call = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sites_create_site","arguments":{"title":"A","slug":"demo"},"_meta":{"x-codex-turn-metadata":` + meta + `}}}`
+	ctx := t.Context()
+	require.NoError(t, h.openAIGateway.SetCodexToolGrants(ctx, []int64{920}, []string{"sites_create_site"}))
+	list := codexToolRequest(h, alice, toolList)
+	require.Equal(t, 200, list.Code)
+	require.Contains(t, list.Body.String(), "sites_create_site")
+	require.Equal(t, http.StatusConflict, codexToolRequest(h, alice, call).Code)
+	require.Empty(t, h.upstream.snapshot(), "discovery and an unbound call must not pick an account")
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+		"model":"gpt-5.4","input":[{"type":"message","role":"user","content":"hello"}],
+		"client_metadata":{"thread_id":"client-A","turn_id":"turn-1"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Codex-Turn-Metadata", meta)
+	req.Header.Set("Authorization", "Bearer "+alice)
+	h.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, http.StatusConflict, codexToolRequest(h, bob, call).Code)
+	require.Equal(t, http.StatusConflict, codexToolRequest(h, alice, strings.Replace(call, "turn-1", "turn-2", 1)).Code)
+	require.Equal(t, http.StatusConflict, codexToolRequest(h, alice, strings.Replace(call, "client-A", "client-B", 1)).Code)
+	reply := codexToolRequest(h, alice, call)
+	require.Equal(t, 200, reply.Code, reply.Body.String())
+	require.Equal(t, "site-1", gjson.Get(reply.Body.String(), "result.structuredContent.project_id").Str)
+	require.Len(t, db.calls, 1)
+	require.Equal(t, int64(920), db.calls[0].AccountID)
+}
+
+func TestCodexToolsFollowParallelTurnsAndPin(t *testing.T) {
+	h, db := toolHarness(t)
+	ctx := t.Context()
+	const key = "sk-video-alice"
+	k := h.apiKeyRepo.keys[key]
+	b := newOAuthVideoTestAccount(921, 2, nil)
+	b.Credentials["chatgpt_user_id"] = "other"
+	h.accountRepo.accounts = append(h.accountRepo.accounts, b)
+	a := &h.accountRepo.accounts[0]
+	s := h.openAIGateway
+	ids := []int64{920, 921}
+	require.NoError(t, s.SetCodexToolGrants(ctx, ids, []string{"sites_get_site"}))
+	require.NotEqual(t, db.grants[920].Revision, db.grants[921].Revision)
+	first := service.CodexToolTurn{ThreadID: "first", TurnID: "same"}
+	second := service.CodexToolTurn{ThreadID: "second", TurnID: "same"}
+	s.BindCodexToolTurn(ctx, k, a, first)
+	s.BindCodexToolTurn(ctx, k, &b, second)
+	call := func(thread string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_my_resources","arguments":{}}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("X-Sub2-Thread-Id", thread)
+		req.Header.Set("X-Sub2-Turn-Id", "same")
+		w := httptest.NewRecorder()
+		h.router.ServeHTTP(w, req)
+		return w.Code
+	}
+	for _, tc := range []struct {
+		thread string
+		want   int64
+	}{{"second", 921}, {"first", 920}, {"second", 921}} {
+		require.Equal(t, 200, call(tc.thread))
+		require.Equal(t, tc.want, db.calls[len(db.calls)-1].AccountID)
+	}
+	// Only this turn moves after a model failover, even if the new account
+	// is disabled. Do not route to another enabled account.
+	s.BindCodexToolTurn(ctx, k, &b, first)
+	require.Equal(t, 200, call("first"))
+	require.Equal(t, int64(921), db.calls[len(db.calls)-1].AccountID)
+	require.NoError(t, s.SetCodexToolGrants(ctx, []int64{921}, []string{}))
+	require.Equal(t, 403, call("first"))
+	require.ErrorIs(t, s.SetCodexToolRoute(ctx, 7100, 921), service.ErrCodexToolDenied)
+	require.NoError(t, s.SetCodexToolRoute(ctx, 7100, 920))
+	require.Equal(t, 200, call("first"))
+	require.Equal(t, int64(920), db.calls[len(db.calls)-1].AccountID)
+	require.NoError(t, s.SetCodexToolGrants(ctx, []int64{921}, []string{"sites_get_site"}))
+	a.Credentials["chatgpt_user_id"] = "replaced"
+	require.Equal(t, 403, call("first"))
+	settings, err := s.CodexToolSettings(ctx, ids)
+	require.NoError(t, err)
+	require.True(t, settings.Accounts[0].Stale)
+	require.Empty(t, settings.Accounts[0].Tools)
+	require.NoError(t, s.SetCodexToolGrants(ctx, []int64{920}, []string{"sites_get_site"}))
+	require.Equal(t, 403, call("second"), "a stale pin must not follow another member")
+	require.NoError(t, s.SetCodexToolRoute(ctx, 7100, 0))
+	require.Equal(t, 200, call("second"))
+	a.Schedulable = false
+	require.ErrorIs(t, s.SetCodexToolGrants(ctx, ids, []string{"sites_create_site"}), service.ErrCodexToolDenied)
+	require.Equal(t, []string{"sites_get_site"}, db.grants[921].Tools, "no partial writes")
+	s.BindCodexToolTurn(ctx, k, a, first)
+	require.Equal(t, 403, call("first"))
+	require.Equal(t, 200, call("second"))
+	require.Empty(t, h.upstream.snapshot())
+}
+
 func TestCodexToolsIsolateResourcesByGatewayUser(t *testing.T) {
 	h, db := toolHarness(t)
 	const alice, bob = "sk-video-alice", "sk-video-bob"
-	for _, key := range []string{alice, bob} {
-		grantTools(t, h, key, "sites_create_site", "sites_get_site", "chatgpt_space_create_page", "chatgpt_space_get_space")
-	}
+	grantTools(t, h, "sites_create_site", "sites_get_site", "chatgpt_space_create_page", "chatgpt_space_get_space")
 	list := codexToolRequest(h, alice, toolList)
 	require.Equal(t, 200, list.Code, list.Body.String())
 	require.NotContains(t, list.Body.String(), "PRIVATE")
@@ -265,8 +380,10 @@ func TestCodexToolsIsolateResourcesByGatewayUser(t *testing.T) {
 	another := *h.apiKeyRepo.keys[alice]
 	another.ID, another.Key = 803, "sk-video-other"
 	h.apiKeyRepo.keys[another.Key] = &another
-	require.Equal(t, 403, codexToolRequest(h, another.Key, toolList).Code)
-	grantTools(t, h, another.Key, "sites_get_site")
+	require.Equal(t, 200, codexToolRequest(h, another.Key, toolList).Code)
+	require.Contains(t, callRPC(t, h, another.Key, "list_my_resources", `{}`).Raw, "page_123")
+	require.NoError(t, h.openAIGateway.SetCodexToolGrants(t.Context(), []int64{920}, []string{"sites_get_site"}))
+	require.NotContains(t, codexToolRequest(h, alice, toolList).Body.String(), "sites_create_site")
 	require.Equal(t, "A", callRPC(t, h, another.Key, "sites_get_site", get).Get("structuredContent.title").String())
 	require.NotContains(t, callRPC(t, h, another.Key, "list_my_resources", `{}`).Raw, "page_123")
 	db.failStart = true
@@ -282,9 +399,9 @@ func TestCodexToolsInvalidRequestsAndRevocation(t *testing.T) {
 	const key = "sk-video-alice"
 	k := h.apiKeyRepo.keys[key]
 	for _, name := range []string{"pets_list_pets", "automations_create", "sites_list_sites", "*", "list_my_resources", "daybreak_defense_factory_open_defense_factory"} {
-		require.ErrorIs(t, h.openAIGateway.SetCodexToolGrant(t.Context(), k, 920, []string{name}), service.ErrCodexToolDenied)
+		require.ErrorIs(t, h.openAIGateway.SetCodexToolGrants(t.Context(), []int64{920}, []string{name}), service.ErrCodexToolDenied)
 	}
-	grantTools(t, h, key, "sites_get_site")
+	grantTools(t, h, "sites_get_site")
 	for _, body := range []string{
 		"[" + toolList + "]",
 		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"sites_get_site"}}`,
@@ -306,7 +423,7 @@ func TestCodexToolsInvalidRequestsAndRevocation(t *testing.T) {
 	k.Status = "disabled"
 	require.NotEqual(t, 200, codexToolRequest(h, key, toolList).Code)
 	k.Status = service.StatusActive
-	require.NoError(t, h.openAIGateway.SetCodexToolGrant(t.Context(), k, 0, []string{}))
+	require.NoError(t, h.openAIGateway.SetCodexToolGrants(t.Context(), []int64{920}, []string{}))
 	require.Equal(t, 403, codexToolRequest(h, key, toolList).Code)
 	require.Len(t, h.upstream.snapshot(), before)
 }
@@ -315,8 +432,7 @@ func TestCodexToolsGatewayVideo(t *testing.T) {
 	h, _ := toolHarness(t)
 	const alice, bob = "sk-video-alice", "sk-video-bob"
 	const name = "video_understanding_video_view"
-	grantTools(t, h, alice, name)
-	grantTools(t, h, bob, name)
+	grantTools(t, h, name)
 	const path = "/v1/mcp/files"
 	w := httptest.NewRecorder()
 	h.router.ServeHTTP(w, buildMultipartMP4Request(t, path, alice, routeTestMP4Bytes()))
@@ -360,11 +476,11 @@ func TestCodexToolsGatewayVideo(t *testing.T) {
 func TestCodexToolsRevokedWhileDiscovering(t *testing.T) {
 	h, db := toolHarness(t)
 	const key = "sk-video-alice"
-	grantTools(t, h, key, "sites_create_site")
+	grantTools(t, h, "sites_create_site")
 	reply := h.upstream.customReply
 	h.upstream.customReply = func(account int64, r *http.Request, b []byte) *http.Response {
 		if gjson.GetBytes(b, "method").String() == "tools/list" {
-			_ = db.SetCodexToolGrant(r.Context(), service.CodexToolGrant{KeyID: 801})
+			_ = db.SetCodexToolGrants(r.Context(), []service.CodexToolGrant{{AccountID: 920}})
 		}
 		return reply(account, r, b)
 	}
@@ -378,7 +494,7 @@ func TestCodexToolsRevokedWhileDiscovering(t *testing.T) {
 func TestCodexToolsVideoModalitiesAndPaging(t *testing.T) {
 	h, _ := toolHarness(t)
 	const key, name = "sk-video-alice", "video_understanding_video_view"
-	grantTools(t, h, key, name)
+	grantTools(t, h, name)
 	w := httptest.NewRecorder()
 	h.router.ServeHTTP(w, buildMultipartMP4Request(t, "/v1/mcp/files", key, routeTestMP4Bytes()))
 	require.Equal(t, 200, w.Code)
@@ -442,7 +558,7 @@ func TestCodexToolsVideoModalitiesAndPaging(t *testing.T) {
 func TestCodexToolsVideoRevokedBeforeUpload(t *testing.T) {
 	h, db := toolHarness(t)
 	const key = "sk-video-alice"
-	grantTools(t, h, key, "video_understanding_video_view")
+	grantTools(t, h, "video_understanding_video_view")
 	w := httptest.NewRecorder()
 	h.router.ServeHTTP(w, buildMultipartMP4Request(t, "/v1/mcp/files", key, routeTestMP4Bytes()))
 	require.Equal(t, 200, w.Code)
@@ -450,7 +566,7 @@ func TestCodexToolsVideoRevokedBeforeUpload(t *testing.T) {
 	reply := h.upstream.customReply
 	h.upstream.customReply = func(account int64, r *http.Request, b []byte) *http.Response {
 		if gjson.GetBytes(b, "method").String() == "tools/list" {
-			_ = db.SetCodexToolGrant(r.Context(), service.CodexToolGrant{KeyID: 801})
+			_ = db.SetCodexToolGrants(r.Context(), []service.CodexToolGrant{{AccountID: 920}})
 		}
 		return reply(account, r, b)
 	}
@@ -464,15 +580,15 @@ func TestCodexToolsAdminGrant(t *testing.T) {
 	h, _ := toolHarness(t)
 	h.handlers.Admin = &handler.AdminHandlers{}
 	var steppedUp int
-	registerAdminAPIKeyRoutes(h.router.Group("/admin", func(c *gin.Context) {
+	registerCodexToolRoutes(h.router.Group("/admin", func(c *gin.Context) {
 		c.Set("auth_method", c.GetHeader("Test-Method"))
 	}), h.handlers, func(c *gin.Context) {
 		steppedUp++
 		c.Next()
 	})
-	do := func(auth, method, body string) *httptest.ResponseRecorder {
+	do := func(auth, method, path, body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(method, "/admin/api-keys/801/codex-tools", strings.NewReader(body))
+		r := httptest.NewRequest(method, "/admin"+path, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Test-Method", auth)
 		h.router.ServeHTTP(w, r)
@@ -481,25 +597,98 @@ func TestCodexToolsAdminGrant(t *testing.T) {
 		require.NotContains(t, w.Body.String(), "member_hash")
 		return w
 	}
-	const valid = `{"account_id":920,"tools":["sites_get_site"]}`
-	require.Equal(t, 403, do("admin_api_key", "PUT", valid).Code)
-	require.Equal(t, 403, do("admin_api_key", "GET", "").Code)
-	require.Equal(t, 400, do("jwt", "PUT", `{"account_id":921,"tools":["sites_get_site"]}`).Code)
-	require.Equal(t, 400, do("jwt", "PUT", `{}`).Code)
-	require.Equal(t, 200, do("jwt", "PUT", valid).Code)
-	require.Equal(t, 4, steppedUp)
-	settings := do("jwt", "GET", "").Body.String()
-	require.Equal(t, int64(920), gjson.Get(settings, "data.account_id").Int(), settings)
-	require.Equal(t, "sites_get_site", gjson.Get(settings, "data.tools.0").String())
-	require.Equal(t, 200, do("jwt", "PUT", `{"account_id":0,"tools":[]}`).Code)
+	const accounts, group = "/accounts/codex-tools", "/groups/7100/codex-tools"
+	const ids = `{"account_ids":[920]}`
+	const valid = `{"account_ids":[920],"tools":["sites_get_site"]}`
+	const pin = `{"account_id":920}`
+	require.Equal(t, 403, do("admin_api_key", "PUT", accounts, valid).Code)
+	require.Equal(t, 403, do("admin_api_key", "POST", accounts+"/preview", ids).Code)
+	require.Equal(t, 403, do("admin_api_key", "PUT", group, pin).Code)
+	require.Equal(t, 403, do("admin_api_key", "GET", group, "").Code)
+	require.Equal(t, 400, do("jwt", "PUT", accounts, `{"account_ids":[920,921],"tools":["sites_get_site"]}`).Code)
+	require.Equal(t, 400, do("jwt", "PUT", accounts, ids).Code)
+	require.Equal(t, 400, do("jwt", "PUT", group, pin).Code)
+	require.Equal(t, 403, codexToolRequest(h, "sk-video-alice", toolList).Code)
+	preview := func() gjson.Result {
+		return gjson.Get(do("jwt", "POST", accounts+"/preview", ids).Body.String(), "data.accounts.0")
+	}
+	require.False(t, preview().Get("configured").Bool())
+	require.Len(t, preview().Get("tools").Array(), 15)
+	require.Equal(t, 200, do("jwt", "PUT", accounts, valid).Code)
+	require.Equal(t, "sites_get_site", preview().Get("tools.0").String())
+	require.Equal(t, 200, do("jwt", "PUT", group, pin).Code)
+	require.Equal(t, 7, steppedUp)
+	route := do("jwt", "GET", group, "").Body.String()
+	require.Equal(t, int64(920), gjson.Get(route, "data.account_id").Int(), route)
+	require.False(t, gjson.Get(route, "data.stale").Bool())
+	require.Equal(t, 200, do("jwt", "PUT", accounts, `{"account_ids":[920],"tools":[]}`).Code)
+	require.True(t, preview().Get("configured").Bool())
+	require.Empty(t, preview().Get("tools").Array())
+	require.True(t, gjson.Get(do("jwt", "GET", group, "").Body.String(), "data.stale").Bool())
+	require.Equal(t, 400, do("jwt", "PUT", group, `{}`).Code)
+	require.Equal(t, 200, do("jwt", "PUT", group, `{"account_id":0}`).Code)
 	require.Equal(t, 403, codexToolRequest(h, "sk-video-alice", toolList).Code)
 	require.Empty(t, h.upstream.snapshot())
+}
+
+func TestCodexToolsLoopbackProxy(t *testing.T) {
+	h, db := toolHarness(t)
+	grantTools(t, h, "sound_generate_audio")
+	// A real listener supplies http.LocalAddrContextKey, unlike a recorder.
+	srv := httptest.NewServer(h.router)
+	defer srv.Close()
+	const call = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sound_generate_audio","arguments":{"caption":{"description":"test"},"seconds":2}}}`
+	post := func(host, forwardedHost, proto, origin, body string, auth bool, status int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/mcp", strings.NewReader(body))
+		require.NoError(t, err)
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if auth {
+			req.Header.Set("Authorization", "Bearer sk-video-alice")
+		}
+		if proto != "" {
+			req.Header.Set("X-Forwarded-Proto", proto)
+		}
+		if forwardedHost != "" {
+			req.Header.Set("X-Forwarded-Host", forwardedHost)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, resp.Body.Close()) }()
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, status, resp.StatusCode, "%s: %s", host, data)
+		return string(data)
+	}
+	const sub, cn = "sub.klno.top", "cn.sub.klno.top"
+	post(sub, sub, "https", "", toolList, false, 401)
+	post(sub, sub, "https", "https://"+sub, call, true, 403)
+	post("sub.klno.top.invalid", sub, "https", "", call, true, 403)
+	post(sub, "other.invalid", "https", "", call, true, 403)
+	post(sub, sub+",other.invalid", "https", "", call, true, 403)
+	post(sub+":8080", sub, "https", "", call, true, 403)
+	post(sub, sub, "http", "", call, true, 403)
+	post(sub, "", "", "", call, true, 403)
+	require.Empty(t, h.upstream.snapshot())
+	for _, host := range []string{sub, cn, sub + ":443"} {
+		require.Contains(t, post(host, host, "https", "", toolList, true, 200), "sound_generate_audio")
+	}
+	// The cn site forwards the main Host but keeps its own X-Forwarded-Host.
+	reply := post(sub, cn, "https", "", call, true, 200)
+	require.Equal(t, "task-proxy", gjson.Get(reply, "result.structuredContent.task_id").String(), reply)
+	require.Len(t, db.calls, 1)
+	require.Equal(t, "ok", db.calls[0].Status)
 }
 
 func TestCodexToolsStreamableClient(t *testing.T) {
 	h, db := toolHarness(t)
 	const key = "sk-video-alice"
-	grantTools(t, h, key, "sites_create_site")
+	grantTools(t, h, "sites_create_site")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		req.Header.Set("Authorization", "Bearer "+key)
 		h.router.ServeHTTP(w, req)
@@ -522,7 +711,7 @@ func TestCodexToolsStreamableClient(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "private prompt")
 	require.Contains(t, string(raw), `"status":"ok"`)
-	require.NoError(t, h.openAIGateway.SetCodexToolGrant(ctx, h.apiKeyRepo.keys[key], 0, nil))
+	require.NoError(t, h.openAIGateway.SetCodexToolGrants(ctx, []int64{920}, []string{}))
 	_, err = session.ListTools(ctx, nil)
 	require.Error(t, err)
 }
