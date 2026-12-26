@@ -619,6 +619,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			if responseID == "" {
 				responseID = extractOpenAIResponseIDFromJSONBytes(dataBytes)
+				// 绑定必须早于终止事件刷给客户端：客户端收到 response.completed 后
+				// 会立即用 previous_response_id 续接，晚绑定会让首轮续接误判为不存在。
+				if responseID != "" {
+					s.bindHTTPResponseAccount(ctx, c, account, responseID)
+				}
 			}
 			forceFlushFailedEvent := false
 			if !capacityFailoverSuppressedLogged && account != nil && account.Platform == PlatformOpenAI &&
